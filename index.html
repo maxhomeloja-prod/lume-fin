@@ -1137,6 +1137,11 @@ tr:hover td{background:var(--surface2);}
         <div class="kpi"><div class="kpi-label">Não contados</div><div class="kpi-value" id="estp-naocont">—</div></div>
       </div>
 
+      <!-- Os KPIs acompanham o filtro. Esta linha existe para que um recorte
+           nunca seja lido como o total da operacao: ela aparece so quando ha
+           filtro ativo e diz de quantos SKUs os numeros acima estao falando. -->
+      <div id="estp-kpi-escopo" style="display:none;margin:-8px 0 16px;font-size:13px;color:var(--amber,#b45309)"></div>
+
       <div id="estp-wrap"></div>
     </div>
 
@@ -4417,10 +4422,29 @@ function renderEstoqueProd(){
   const modo=document.getElementById('estp-mostrar')?.value||'todos';
   const num=v=>(v===null||v===undefined)?null:parseFloat(v);
 
-  // KPIs sobre o conjunto INTEIRO, nunca sobre o filtro: o valor em estoque
-  // da empresa nao muda porque alguem digitou um SKU na busca.
+  const linhas=_estpDados.filter(r=>{
+    if(filtro&&!String(r.sku).toUpperCase().includes(filtro))return false;
+    const sal=num(r.saldo), cpv=num(r.cpv_vigente);
+    if(modo==='contados')      return sal!==null;
+    if(modo==='nao-contados')  return sal===null;
+    if(modo==='positivo')      return sal!==null&&sal>0;
+    if(modo==='negativo')      return sal!==null&&sal<0;
+    if(modo==='zerado')        return sal===0;
+    if(modo==='sem-cpv')       return cpv===null;
+    return true;
+  });
+
+  // ── OS KPIs ACOMPANHAM O FILTRO ──────────────────────────────────────
+  // Mudado em 01/12/2026, a pedido do usuario. O que estava aqui antes somava
+  // sempre o conjunto inteiro, com o argumento de que o valor em estoque da
+  // operacao nao muda porque alguem digitou um SKU na busca. O argumento nao
+  // resiste ao uso: quem filtra "Negativos" quer saber quanto vale o que esta
+  // negativo, nao o total que ja estava na tela antes de filtrar.
+  //
+  // O risco do que o argumento protegia e real — recorte lido como total — e
+  // esta tratado em estp-kpi-escopo, que avisa quando o numero e de um filtro.
   let valor=0, contados=0, negativos=0, naoContados=0;
-  _estpDados.forEach(r=>{
+  linhas.forEach(r=>{
     const sal=num(r.saldo), vpz=num(r.valor_piso_zero);
     if(sal===null){naoContados++;return;}   // sem balanco: nao se sabe
     contados++;
@@ -4434,23 +4458,33 @@ function renderEstoqueProd(){
   document.getElementById('estp-neg').textContent=fN(negativos);
   document.getElementById('estp-naocont').textContent=fN(naoContados);
 
-  const linhas=_estpDados.filter(r=>{
-    if(filtro&&!String(r.sku).toUpperCase().includes(filtro))return false;
-    const sal=num(r.saldo), cpv=num(r.cpv_vigente);
-    if(modo==='contados')      return sal!==null;
-    if(modo==='nao-contados')  return sal===null;
-    if(modo==='positivo')      return sal!==null&&sal>0;
-    if(modo==='negativo')      return sal!==null&&sal<0;
-    if(modo==='zerado')        return sal===0;
-    if(modo==='sem-cpv')       return cpv===null;
-    return true;
-  });
+  // AVISO DE RECORTE: so com filtro ativo. Sem filtro a linha fica escondida,
+  // porque ai os KPIs sao o total e nao ha o que ressalvar.
+  const esc=document.getElementById('estp-kpi-escopo');
+  if(esc){
+    const filtrando=!!filtro||modo!=='todos';
+    esc.style.display=filtrando?'block':'none';
+    if(filtrando){
+      const rot=document.querySelector("#estp-mostrar option[value='"+modo+"']");
+      const partes=[];
+      if(filtro)partes.push('SKU contendo "'+filtro+'"');
+      if(modo!=='todos')partes.push((rot?rot.textContent:modo).toLowerCase());
+      esc.textContent='⚠ Os números acima são do filtro ('+partes.join(' · ')+
+        '): '+fN(linhas.length)+' de '+fN(_estpDados.length)+' SKUs. Limpe o filtro para ver o total da operação.';
+    }
+  }
+
+  // O conjunto INTEIRO, nao o filtrado: os estados vazios abaixo falam da
+  // operacao ("nenhum SKU foi contado ainda"), e usar a contagem filtrada
+  // faria o filtro "Negativos" sem resultado anunciar que nada foi contado.
+  let contadosTotal=0;
+  for(const r of _estpDados){ if(num(r.saldo)!==null)contadosTotal++; }
 
   if(!_estpDados.length){
     wrap.innerHTML=`<div class="empty"><div class="empty-icon">🏷️</div><div class="empty-title">Nenhum SKU com CPV nesta empresa</div><div class="empty-sub">O estoque nasce do cadastro de CPV. Cadastre o custo por unidade em Cadastros &gt; Custos (CPV) e o SKU aparece aqui, aguardando contagem.</div></div>`;
     return;
   }
-  if(!contados){
+  if(!contadosTotal){
     wrap.innerHTML=`<div class="empty">
       <div class="empty-icon">⚖</div>
       <div class="empty-title">Nenhum SKU foi contado ainda</div>
