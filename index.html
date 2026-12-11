@@ -6862,9 +6862,29 @@ function dreSubAba(nome){
 function loadDREFacilitado(){
   const box=document.getElementById('dref-empresas');
   if(box&&!box.children.length){
-    box.innerHTML=EMPRESAS.map(e=>
+    // ALIQUOTA POR EMPRESA, digitada e nao gravada (decidido em 11/12/2026).
+    // Por empresa porque o regime e a faixa do Simples sao de cada CNPJ, e o
+    // imposto e SOMA(bruto da empresa x aliquota da empresa) — nao a aliquota
+    // de uma aplicada ao bruto das duas.
+    //
+    // Nao gravada: a aliquota muda com o tempo e gravar um valor unico
+    // recalcularia as DREs passadas com a aliquota de hoje. Quem reabrir
+    // agosto digita a de agosto. A caixa e montada uma vez por sessao, entao o
+    // valor persiste enquanto a aba fica aberta.
+    //
+    // EM BRANCO NAO E ZERO: empresa com faturamento e sem aliquota digitada
+    // deixa a linha de imposto e tudo abaixo dela indisponivel, com aviso.
+    // Zero digitado e aceito e significa isento — e uma afirmacao, nao ausencia.
+    box.innerHTML='<div style="font-size:10px;color:var(--text3);margin-bottom:5px">Empresa · alíquota de imposto sobre faturamento (%)</div>'+
+    EMPRESAS.map(e=>
       '<label style="display:flex;align-items:center;gap:7px;padding:3px 0;cursor:pointer;font-size:12px">'+
-      '<input type="checkbox" class="dref-emp-chk" value="'+e.id+'" checked><span>'+e.nome+'</span></label>'
+      '<input type="checkbox" class="dref-emp-chk" value="'+e.id+'" checked>'+
+      '<span style="flex:1">'+e.nome+'</span>'+
+      '<input type="number" class="dref-aliq" data-emp="'+e.id+'" step="0.01" min="0" max="100" '+
+      'placeholder="%" title="Alíquota média de imposto sobre o faturamento bruto desta empresa" '+
+      'onclick="event.stopPropagation()" '+
+      'style="width:64px;padding:2px 5px;font-size:11px;text-align:right;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text)">'+
+      '</label>'
     ).join('')+
     // Caixa fisico e por USUARIO, nao por empresa: caixa_saidas nao tem
     // empresa_id. Entao ele entra inteiro ou nao entra — nao da para ratear
@@ -6935,28 +6955,70 @@ async function dreFacMontar(){
     // em setembro/2026: diferenca 0,00. Se um dia divergirem, a consistencia
     // interna com os denominadores das escalas vale mais que a igualdade.
     const [cpvF,trans,cxSai]=await Promise.all([
-      sbRpc('dre_cpv_facilitado',{p_empresa_ids:ids,p_de:dIni,p_ate:dFim}),
+      sbRpc('dre_cpv_facilitado_emp',{p_empresa_ids:ids,p_de:dIni,p_ate:dFim}),
       sbGet('transacoes','?'+qEmp+'&status=eq.CONFIRMADA&data=gte.'+dIni+'&data=lte.'+dFim+'&select=valor,tipo,categoria_id&limit=5000'),
       comCaixa
         ? sbGet('caixa_saidas','?user_id=eq.'+uid+'&data=gte.'+dIni+'&data=lte.'+dFim+'&select=valor_total,categoria_id&limit=1000')
         : Promise.resolve([])
     ]);
 
-    const f=(Array.isArray(cpvF)?cpvF[0]:cpvF)||{};
+    // UMA LINHA POR EMPRESA (11/12/2026). A funcao antiga devolvia o
+    // consolidado e nao dava para aplicar aliquota por CNPJ.
+    //
+    // As coberturas sao reconstruidas somando os NUMERADORES e dividindo pela
+    // receita somada — nao e media das coberturas. Media de media erraria
+    // sempre que as empresas tivessem faturamentos diferentes, e as suas tem
+    // (737 mil contra 299 mil em novembro). Conferido em 11/12: a cobertura
+    // reconstruida bateu com a agregada da funcao antiga, 99,81 e 99,54.
+    const linhasEmp=Array.isArray(cpvF)?cpvF:(cpvF?[cpvF]:[]);
     const num=v=>(v===null||v===undefined)?null:Number(v);
-    const receita   =num(f.bruto_total)||0;
-    const cobCpv    =num(f.cobertura_cpv_pct);
-    const cobLiq    =num(f.cobertura_liq_pct);
-    const skusSemCpv=parseInt(f.skus_sem_cpv)||0;
-    const linhasComCpv=parseInt(f.linhas_com_cpv)||0;
-    const linhasTotal =parseInt(f.linhas_total)||0;
+
+    // Aliquotas digitadas no cabecalho. Campo vazio NAO entra no mapa: a
+    // diferenca entre "nao informou" e "informou zero" e o que decide se a
+    // linha fecha ou fica indisponivel.
+    const aliqPorEmp={};
+    document.querySelectorAll('.dref-aliq').forEach(i=>{
+      const txt=String(i.value||'').trim();
+      if(!txt)return;
+      const v=parseFloat(txt.replace(',','.'));
+      if(Number.isFinite(v)&&v>=0&&v<=100)aliqPorEmp[i.dataset.emp]=v;
+    });
+
+    let receita=0,brutoComCpv=0,brutoComLiq=0,cpvConh=0,comConh=0;
+    let cpvExtrSoma=0,comExtrSoma=0,linhasComCpv=0,linhasTotal=0;
+    let skusSemCpv=0,impRecSoma=0;
+    const empSemAliq=[];
+    linhasEmp.forEach(r=>{
+      const bt=num(r.bruto_total)||0;
+      receita     +=bt;
+      brutoComCpv +=num(r.bruto_com_cpv)||0;
+      brutoComLiq +=num(r.bruto_com_liquido)||0;
+      cpvConh     +=num(r.cpv_conhecido)||0;
+      comConh     +=num(r.comissao_conhecida)||0;
+      cpvExtrSoma +=num(r.cpv_extrapolado)||0;
+      comExtrSoma +=num(r.comissao_extrapolada)||0;
+      linhasComCpv+=parseInt(r.linhas_com_cpv)||0;
+      linhasTotal +=parseInt(r.linhas_total)||0;
+      // Global, nao soma dos distintos por empresa: SKU sem CPV nas duas
+      // empresas seria contado duas vezes, e os catalogos compartilham 617
+      // SKUs (medido em 01/12).
+      skusSemCpv=Math.max(skusSemCpv,parseInt(r.skus_sem_cpv_global)||0);
+      const a=aliqPorEmp[r.empresa_id];
+      if(a===undefined){ if(bt>0)empSemAliq.push(r.empresa_id); }
+      else impRecSoma+=bt*a/100;
+    });
+    // Mesmo arredondamento da funcao: ROUND(...,2).
+    const cobCpv=receita>0?Math.round(100*brutoComCpv/receita*100)/100:null;
+    const cobLiq=receita>0?Math.round(100*brutoComLiq/receita*100)/100:null;
+    // Empresa com faturamento e sem aliquota -> imposto NULO, nao zero.
+    const impRec=empSemAliq.length?null:impRecSoma;
 
     // null aqui nao e "zero": e "nao sei". Propaga para baixo em vez de virar
     // um numero que ninguem conferiu.
     const cpvOk=(cobCpv!==null&&cobCpv>=DREF_PISO_COBERTURA);
     const liqOk=(cobLiq!==null&&cobLiq>=DREF_PISO_COBERTURA);
-    const cpvVal  =cpvOk?(num(f.cpv_extrapolado)||0):null;
-    const comissao=liqOk?(num(f.comissao_extrapolada)||0):null;
+    const cpvVal  =cpvOk?cpvExtrSoma:null;
+    const comissao=liqOk?comExtrSoma:null;
 
     // Soma por grupo, espelhando o balancete: pula transferencia, le o tipo no
     // filho, e acumula o valor COM SINAL (despesa negativa). O abs sai so na
@@ -6967,6 +7029,15 @@ async function dreFacMontar(){
       if(CATS_ESPECIAIS.has(catId))return;
       if(tipoDaCategoria(catId)==='RECEITA')return;
       const g=grupoDaCategoria(catId);
+      // IMPOSTO_RECEITA fica FORA da DRE, e a checagem vem ANTES do fallback
+      // para SEM: um grupo que porG nao conhece cairia em SEM, que e somado em
+      // despesa operacional — o imposto sobre faturamento entraria dentro do
+      // EBITDA, calado, alem de dobrar com a linha da aliquota.
+      //
+      // Fora da DRE e nao fora do sistema: o pagamento da guia continua inteiro
+      // no balancete e nas visoes de caixa, que e onde ele e verdade. Aqui ele
+      // sairia no mes do pagamento, e esta DRE e por competencia na receita.
+      if(g==='IMPOSTO_RECEITA')return;
       const k=(porG[g]!==undefined)?g:'SEM';
       porG[k]+=valorAssinado;
       const nome=nomeDoPaiCategoria(catId);
@@ -6981,14 +7052,19 @@ async function dreFacMontar(){
     const fin  =Math.abs(porG.FINANCEIRA);
     const imp  =Math.abs(porG.IMPOSTO);
 
-    const receitaLiq=(comissao===null)?null:receita-comissao;
+    // O imposto sobre faturamento entra ANTES da comissao, por competencia,
+    // junto com ela — e nao depois do EBITDA, onde entrava pelo pagamento da
+    // guia. A guia e paga no mes seguinte: contabilizada ali, o imposto caia
+    // no mes errado, alem de dobrar com esta linha.
+    const receitaLiq=(comissao===null||impRec===null)?null:receita-impRec-comissao;
     const lucroBruto=(receitaLiq===null||cpvVal===null)?null:receitaLiq-cpvVal;
     const ebitda    =(lucroBruto===null)?null:lucroBruto-opex;
     const lucroLiq  =(ebitda===null)?null:ebitda-fin-imp;
 
-    _drefDados={receita,comissao,receitaLiq,cpvVal,lucroBruto,opex,ebitda,fin,imp,lucroLiq,
+    _drefDados={receita,impRec,comissao,receitaLiq,cpvVal,lucroBruto,opex,ebitda,fin,imp,lucroLiq,
                 detG,porG,cobCpv,cobLiq,cpvOk,liqOk,skusSemCpv,linhasComCpv,linhasTotal,
-                cpvConhecido:num(f.cpv_conhecido),comissaoConhecida:num(f.comissao_conhecida),
+                cpvConhecido:cpvConh,comissaoConhecida:comConh,
+                empSemAliq,aliqPorEmp,porEmpresa:linhasEmp,
                 dIni,dFim,comCaixa,empresas:EMPRESAS.filter(e=>ids.indexOf(e.id)>=0)};
 
     const card=(cor,html)=>'<div class="card" style="border-left:3px solid var('+cor+');background:var(--surface2);margin-bottom:12px;padding:10px 12px;font-size:12px;color:var(--text)">'+html+'</div>';
@@ -7002,6 +7078,16 @@ async function dreFacMontar(){
         (100-(cobCpv||0)).toFixed(0)+'% da receita a partir do resto não seria estimativa, seria chute. '+
         (skusSemCpv?'<br><br>Faltam cadastrar '+skusSemCpv+' SKU(s) em Cadastros → Custos (CPV). ':'')+
         'Se o período for antigo, pode ser só vigência: custo cadastrado hoje não vale para venda de antes, por desenho.');
+    }
+    if(empSemAliq.length){
+      const nomes=empSemAliq.map(id=>{
+        const e=EMPRESAS.find(x=>x.id===id);return e?e.nome:id;
+      }).join(', ');
+      avisoEl.innerHTML+=card('--red',
+        '<b>Alíquota de imposto não informada.</b> '+nomes+' tem faturamento no período e nenhuma '+
+        'alíquota digitada no cabeçalho. A linha de imposto sobre receita bruta e tudo abaixo dela '+
+        'ficam indisponíveis — campo em branco não é zero. '+
+        'Se a empresa é isenta, digite <b>0</b>: aí é uma afirmação, não ausência.');
     }
     if(!liqOk){
       avisoEl.innerHTML+=card('--red',
@@ -7048,6 +7134,13 @@ function dreFacHtml(d){
 
   let h='<table class="dre-tbl"><thead><tr><th>Conta</th><th style="text-align:right">Valor</th><th style="text-align:right">AV%</th></tr></thead><tbody>';
   h+=L('Receita de faturamento (bruta)',d.receita,'dre-calc','dos registros de venda, a varejo');
+  h+=L('(−) Impostos sobre receita bruta',d.impRec===null?null:-d.impRec,'',
+       d.impRec===null
+         ? 'alíquota não informada para '+d.empSemAliq.length+' empresa(s)'
+         : d.empresas.map(e=>{
+             const a=d.aliqPorEmp[e.id];
+             return e.nome.split(' ')[0]+' '+(a===undefined?'—':a.toFixed(2).replace('.',',')+'%');
+           }).join(' · '));
   h+=L('(−) Comissões e taxas de marketplace',d.comissao===null?null:-d.comissao,'',
        d.liqOk
          ? (d.cobLiq<99.5?'extrapolada de '+d.cobLiq.toFixed(1)+'% da receita':'bruto menos líquido das vendas do período')
@@ -7064,7 +7157,8 @@ function dreFacHtml(d){
   h+=L('= EBITDA',d.ebitda,'dre-calc','igual ao EBIT: não há depreciação lançada no sistema');
   h+=L('(−) Despesas Financeiras',-d.fin);
   h+=itens(d.detG.FINANCEIRA);
-  h+=L('(−) Impostos',-d.imp);
+  h+=L('(−) Impostos sobre o lucro',-d.imp,'',
+       'do balancete · imposto sobre faturamento está na linha de cima, por competência');
   h+=itens(d.detG.IMPOSTO);
   h+=L('= Lucro Líquido do período',d.lucroLiq,'dre-calc');
   h+='</tbody></table>';
@@ -8498,7 +8592,18 @@ const GRUPOS_DESP=[
   {k:'CPV',        titulo:'Despesas CPV'},
   {k:'OPERACIONAL',titulo:'Despesas Operacionais'},
   {k:'FINANCEIRA', titulo:'Despesas Financeiras'},
-  {k:'IMPOSTO',    titulo:'Impostos'}
+  {k:'IMPOSTO',    titulo:'Impostos sobre o lucro'},
+  // ACRESCENTADO EM 11/12/2026. Sem este bloco a categoria cairia em SEM,
+  // porque o balancete manda para SEM todo grupo que nao reconhece:
+  //     porGrupo[porGrupo[g.grupo] ? g.grupo : 'SEM'].push(g)
+  // Nao desapareceria dos totais, mas apareceria sob a nota do bloco ambar,
+  // que diz "somam em Despesas Operacionais na DRE Facilitado" — e para esta
+  // categoria isso virou mentira, porque a DRE Facilitado agora a pula.
+  {k:'IMPOSTO_RECEITA', titulo:'Impostos sobre faturamento',
+   nota:'Saem do banco no mes do pagamento da guia e por isso ficam INTEIROS aqui e no fluxo de caixa. '+
+        'Na DRE Facilitado eles NAO aparecem: lá o imposto sobre faturamento é calculado pela alíquota '+
+        'informada no cabeçalho, por competência, no mes da receita que o gerou. Contar os dois somaria '+
+        'o mesmo imposto duas vezes, e no mes errado.'}
 ];
 
 function renderBalancete(){
@@ -8527,7 +8632,7 @@ function renderBalancete(){
   // o que nao estava na lista. Agora o bloco vem da coluna grupo_dre e, dentro
   // dele, a maior despesa aparece primeiro (total e negativo, logo crescente).
   var despTodas=Object.values(agrupado).filter(function(g){return g.tipo==='DESPESA'&&!g.especial;});
-  var porGrupo={CPV:[],OPERACIONAL:[],FINANCEIRA:[],IMPOSTO:[],SEM:[]};
+  var porGrupo={CPV:[],OPERACIONAL:[],FINANCEIRA:[],IMPOSTO:[],IMPOSTO_RECEITA:[],SEM:[]};
   despTodas.forEach(function(g){
     porGrupo[porGrupo[g.grupo]?g.grupo:'SEM'].push(g);
   });
@@ -8577,7 +8682,8 @@ function renderBalancete(){
   document.getElementById('bal-corpo').innerHTML=
     secao('Receitas',rec,'recei',totalRec,'rec')+
     GRUPOS_DESP.map(function(g){
-      return secao(g.titulo,porGrupo[g.k],'desp',totalRec,g.k);
+      return secao(g.titulo,porGrupo[g.k],'desp',totalRec,g.k,
+                   g.nota?{nota:g.nota}:undefined);
     }).join('')+
     // Bloco ambar das nao classificadas, depois dos quatro e antes das
     // transferencias, dizendo o que a falta de grupo provoca na DRE.
@@ -8621,7 +8727,7 @@ function imprimirBalancete(){
   // lista de ordenacao por nome. Se a divisao entrasse so na tela, o balancete
   // impresso passaria a discordar dela — mesmo periodo, mesmos dados, blocos
   // diferentes. A ordenacao por nome saiu das duas.
-  var porGrupoPr={CPV:[],OPERACIONAL:[],FINANCEIRA:[],IMPOSTO:[],SEM:[]};
+  var porGrupoPr={CPV:[],OPERACIONAL:[],FINANCEIRA:[],IMPOSTO:[],IMPOSTO_RECEITA:[],SEM:[]};
   Object.values(agrupado).filter(function(g){return g.tipo==='DESPESA'&&!g.especial;})
     .forEach(function(g){porGrupoPr[porGrupoPr[g.grupo]?g.grupo:'SEM'].push(g);});
   Object.keys(porGrupoPr).forEach(function(k){
