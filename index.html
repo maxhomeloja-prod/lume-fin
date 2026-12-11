@@ -6791,6 +6791,9 @@ function _dreExportarPDF(d,emps,ano){
 
 let _dreDados=null;
 let _drefDados=null;
+// Id da linha de transacao_juros por origem ('T:'+id ou 'C:'+id). Guardado
+// para o salvamento saber se e INSERT ou UPDATE, sem uma consulta a mais.
+let _drefJurosIds={};
 
 function loadDRE(){
   const box=document.getElementById('dre-empresas');
@@ -6954,12 +6957,16 @@ async function dreFacMontar(){
     // A receita sai de bruto_total. Conferido contra vendas_kpis.total_receita
     // em setembro/2026: diferenca 0,00. Se um dia divergirem, a consistencia
     // interna com os denominadores das escalas vale mais que a igualdade.
-    const [cpvF,trans,cxSai]=await Promise.all([
+    const [cpvF,trans,cxSai,jurosRows]=await Promise.all([
       sbRpc('dre_cpv_facilitado_emp',{p_empresa_ids:ids,p_de:dIni,p_ate:dFim}),
-      sbGet('transacoes','?'+qEmp+'&status=eq.CONFIRMADA&data=gte.'+dIni+'&data=lte.'+dFim+'&select=valor,tipo,categoria_id&limit=5000'),
+      sbGet('transacoes','?'+qEmp+'&status=eq.CONFIRMADA&data=gte.'+dIni+'&data=lte.'+dFim+'&select=id,valor,tipo,categoria_id,data,descricao,empresa_id&limit=5000'),
       comCaixa
-        ? sbGet('caixa_saidas','?user_id=eq.'+uid+'&data=gte.'+dIni+'&data=lte.'+dFim+'&select=valor_total,categoria_id&limit=1000')
-        : Promise.resolve([])
+        ? sbGet('caixa_saidas','?user_id=eq.'+uid+'&data=gte.'+dIni+'&data=lte.'+dFim+'&select=id,valor_total,categoria_id,data,descricao&limit=1000')
+        : Promise.resolve([]),
+      // Juros informado parcela por parcela. Sem filtro de data porque a tabela
+      // nao tem data: a chave e o lancamento, e os ids do periodo filtram por
+      // si. Vem tudo das empresas do dono mais as saidas de caixa dele.
+      sbGet('transacao_juros','?select=id,transacao_id,caixa_saida_id,juros&limit=5000')
     ]);
 
     // UMA LINHA POR EMPRESA (11/12/2026). A funcao antiga devolvia o
@@ -7025,7 +7032,18 @@ async function dreFacMontar(){
     // hora de exibir — igual ao renderBalancete.
     const porG={CPV:0,OPERACIONAL:0,FINANCEIRA:0,IMPOSTO:0,SEM:0};
     const detG={CPV:{},OPERACIONAL:{},FINANCEIRA:{},IMPOSTO:{},SEM:{}};
-    function somar(catId,valorAssinado){
+    // Juros informado, indexado por origem. 'T:'+id para banco, 'C:'+id para
+    // caixa fisico. Guarda tambem o id da linha, para o salvamento saber se
+    // grava ou atualiza.
+    const jurosPorOrigem={}; _drefJurosIds={};
+    (Array.isArray(jurosRows)?jurosRows:[]).forEach(r=>{
+      const k=r.transacao_id?('T:'+r.transacao_id):('C:'+r.caixa_saida_id);
+      jurosPorOrigem[k]=Number(r.juros)||0;
+      _drefJurosIds[k]=r.id;
+    });
+    const pendentesJuros=[];
+
+    function somar(catId,valorAssinado,origem,origemId,meta){
       if(CATS_ESPECIAIS.has(catId))return;
       if(tipoDaCategoria(catId)==='RECEITA')return;
       const g=grupoDaCategoria(catId);
@@ -7038,18 +7056,54 @@ async function dreFacMontar(){
       // no balancete e nas visoes de caixa, que e onde ele e verdade. Aqui ele
       // sairia no mes do pagamento, e esta DRE e por competencia na receita.
       if(g==='IMPOSTO_RECEITA')return;
+
+      // ── PARCELA DE EMPRESTIMO: SO O JUROS E DESPESA ───────────────────
+      // 11/12/2026. O extrato traz a parcela inteira, principal + juros. O
+      // principal nao e despesa: e troca de passivo por caixa. Somando o valor
+      // cheio, o Lucro Liquido saia menor do que e, pelo principal do periodo.
+      //
+      // Juros nao informado NAO vale zero nem vale a parcela cheia: o
+      // lancamento vira pendencia, e a linha de Despesas Financeiras e o Lucro
+      // Liquido ficam indisponiveis. Numero ausente vale mais que numero
+      // errado — mesma regra do frete zero do ML e da aliquota em branco.
+      if(exigeJuros(catId)){
+        const kj=origem+':'+origemId;
+        const j=jurosPorOrigem[kj];
+        if(j===undefined){
+          pendentesJuros.push({origem,origemId,
+            valor:Math.abs(valorAssinado),
+            data:(meta&&meta.data)||null,
+            descricao:(meta&&meta.descricao)||null,
+            empresaId:(meta&&meta.empresaId)||null,
+            categoria:nomeDoPaiCategoria(catId)});
+          return;
+        }
+        // O sinal segue a convencao de porG: despesa negativa, abs so na
+        // exibicao.
+        porG.FINANCEIRA+=-j;
+        const rot=nomeDoPaiCategoria(catId)+' — juros';
+        detG.FINANCEIRA[rot]=(detG.FINANCEIRA[rot]||0)+(-j);
+        return;
+      }
+
       const k=(porG[g]!==undefined)?g:'SEM';
       porG[k]+=valorAssinado;
       const nome=nomeDoPaiCategoria(catId);
       detG[k][nome]=(detG[k][nome]||0)+valorAssinado;
     }
-    trans.forEach(t=>somar(t.categoria_id, t.tipo==='DEBIT'?-Math.abs(t.valor):Math.abs(t.valor)));
-    cxSai.forEach(s=>somar(s.categoria_id, -Math.abs(s.valor_total)));
+    trans.forEach(t=>somar(t.categoria_id,
+      t.tipo==='DEBIT'?-Math.abs(t.valor):Math.abs(t.valor),
+      'T', t.id, {data:t.data,descricao:t.descricao,empresaId:t.empresa_id}));
+    cxSai.forEach(s=>somar(s.categoria_id, -Math.abs(s.valor_total),
+      'C', s.id, {data:s.data,descricao:s.descricao,empresaId:null}));
 
     // Sem grupo entra como operacional. Erro conservador: se na verdade for
     // juro ou imposto, o EBITDA sai menor do que e — nunca maior.
     const opex =Math.abs(porG.OPERACIONAL)+Math.abs(porG.SEM);
-    const fin  =Math.abs(porG.FINANCEIRA);
+    // Parcela de emprestimo sem juros informado deixa a despesa financeira
+    // INDISPONIVEL. porG.FINANCEIRA ja tem as tarifas bancarias inteiras e os
+    // juros que FORAM informados; o que falta nao e zero, e desconhecido.
+    const fin  =pendentesJuros.length?null:Math.abs(porG.FINANCEIRA);
     const imp  =Math.abs(porG.IMPOSTO);
 
     // O imposto sobre faturamento entra ANTES da comissao, por competencia,
@@ -7059,12 +7113,12 @@ async function dreFacMontar(){
     const receitaLiq=(comissao===null||impRec===null)?null:receita-impRec-comissao;
     const lucroBruto=(receitaLiq===null||cpvVal===null)?null:receitaLiq-cpvVal;
     const ebitda    =(lucroBruto===null)?null:lucroBruto-opex;
-    const lucroLiq  =(ebitda===null)?null:ebitda-fin-imp;
+    const lucroLiq  =(ebitda===null||fin===null)?null:ebitda-fin-imp;
 
     _drefDados={receita,impRec,comissao,receitaLiq,cpvVal,lucroBruto,opex,ebitda,fin,imp,lucroLiq,
                 detG,porG,cobCpv,cobLiq,cpvOk,liqOk,skusSemCpv,linhasComCpv,linhasTotal,
                 cpvConhecido:cpvConh,comissaoConhecida:comConh,
-                empSemAliq,aliqPorEmp,porEmpresa:linhasEmp,
+                empSemAliq,aliqPorEmp,porEmpresa:linhasEmp,pendentesJuros,
                 dIni,dFim,comCaixa,empresas:EMPRESAS.filter(e=>ids.indexOf(e.id)>=0)};
 
     const card=(cor,html)=>'<div class="card" style="border-left:3px solid var('+cor+');background:var(--surface2);margin-bottom:12px;padding:10px 12px;font-size:12px;color:var(--text)">'+html+'</div>';
@@ -7078,6 +7132,35 @@ async function dreFacMontar(){
         (100-(cobCpv||0)).toFixed(0)+'% da receita a partir do resto não seria estimativa, seria chute. '+
         (skusSemCpv?'<br><br>Faltam cadastrar '+skusSemCpv+' SKU(s) em Cadastros → Custos (CPV). ':'')+
         'Se o período for antigo, pode ser só vigência: custo cadastrado hoje não vale para venda de antes, por desenho.');
+    }
+    if(pendentesJuros.length){
+      const fmt=v=>Number(v).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+      avisoEl.innerHTML+=card('--red',
+        '<b>Juros não informado em '+pendentesJuros.length+' parcela(s) de empréstimo.</b><br>'+
+        'O extrato traz a parcela inteira — principal + juros — e só o juros é despesa. '+
+        'Amortização de principal é troca de passivo por caixa, não custo. '+
+        'Enquanto faltar, <b>Despesas Financeiras</b> e <b>Lucro Líquido</b> ficam indisponíveis: '+
+        'assumir zero inflaria o lucro, assumir a parcela cheia o reduziria.<br>'+
+        '<span style="color:var(--text3);font-size:11px">Parcela sem juros nenhum existe — nesse caso digite <b>0</b>.</span>'+
+        '<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px">'+
+        pendentesJuros.map((pj,i)=>{
+          const inp='drefj_'+i;
+          return '<div style="display:flex;align-items:center;gap:8px;background:var(--surface);padding:6px 8px;border-radius:5px">'+
+            '<div style="flex:1;min-width:0">'+
+              '<div style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+
+                (pj.data?fDate(pj.data):'—')+' · '+(pj.descricao||pj.categoria)+
+                (pj.origem==='C'?' <span style="color:var(--amber)">· caixa físico</span>':'')+
+              '</div>'+
+              '<div style="font-size:10px;color:var(--text3)">parcela de R$ '+fmt(pj.valor)+'</div>'+
+            '</div>'+
+            '<input type="number" id="'+inp+'" step="0.01" min="0" max="'+pj.valor+'" placeholder="juros R$" '+
+            'style="width:104px;padding:3px 6px;font-size:11px;text-align:right;border:1px solid var(--border);border-radius:4px;background:var(--surface2);color:var(--text)">'+
+            '<button class="btn btn-secondary btn-sm" style="padding:3px 9px;font-size:11px" '+
+            'onclick="drefSalvarJuros(\''+pj.origem+'\',\''+pj.origemId+'\','+
+            (pj.empresaId?('\''+pj.empresaId+'\''):'null')+',\''+inp+'\','+pj.valor+')">Gravar</button>'+
+            '</div>';
+        }).join('')+
+        '</div>');
     }
     if(empSemAliq.length){
       const nomes=empSemAliq.map(id=>{
@@ -7155,7 +7238,10 @@ function dreFacHtml(d){
   h+=itens(d.detG.OPERACIONAL);
   h+=itens(d.detG.SEM);
   h+=L('= EBITDA',d.ebitda,'dre-calc','igual ao EBIT: não há depreciação lançada no sistema');
-  h+=L('(−) Despesas Financeiras',-d.fin);
+  h+=L('(−) Despesas Financeiras',d.fin===null?null:-d.fin,'',
+       d.fin===null
+         ? 'juros não informado em '+d.pendentesJuros.length+' parcela(s)'
+         : 'tarifas inteiras · de empréstimo, só o juros informado');
   h+=itens(d.detG.FINANCEIRA);
   h+=L('(−) Impostos sobre o lucro',-d.imp,'',
        'do balancete · imposto sobre faturamento está na linha de cima, por competência');
@@ -7169,6 +7255,46 @@ function dreFacHtml(d){
      'Despesas pelo que saiu do banco e do caixa (regime de caixa). A aba Resultado usa registros_despesa por competência — os dois números não precisam coincidir.'+
      '</div>';
   return h;
+}
+
+// Grava o juros de UMA parcela e recalcula a DRE.
+//
+// O gatilho transacao_juros_valida() recusa juros maior que a parcela; o max do
+// input tambem, mas input e sugestao e gatilho e garantia. Mensagem de erro do
+// banco vai inteira para a tela em vez de virar "erro ao salvar": ela diz o
+// valor da parcela e o que o usuario digitou.
+async function drefSalvarJuros(origem,origemId,empresaId,inputId,valorParcela){
+  const el=document.getElementById(inputId);
+  const txt=String(el&&el.value||'').trim();
+  // Vazio nao e zero. Se a parcela nao tem juros, o usuario digita 0 — e isso
+  // e uma afirmacao, nao ausencia.
+  if(!txt){alert('Informe o juros desta parcela. Se ela não tem juros nenhum, digite 0.');return;}
+  const v=parseFloat(txt.replace(',','.'));
+  if(!Number.isFinite(v)||v<0){alert('Valor inválido.');return;}
+  if(v>Number(valorParcela)+0.005){
+    alert('O juros ('+v.toFixed(2)+') não pode ser maior que a parcela ('+Number(valorParcela).toFixed(2)+').\n\n'+
+          'O juros é a PARTE da parcela que é custo; o resto é amortização de principal, que não entra na DRE.');
+    return;
+  }
+  const btn=el&&el.nextElementSibling;
+  if(btn){btn.disabled=true;btn.textContent='...';}
+  try{
+    const jaTem=_drefJurosIds[origem+':'+origemId];
+    if(jaTem){
+      await sbPatch('transacao_juros','id=eq.'+jaTem,{juros:v,informado_em:new Date().toISOString()});
+    }else{
+      const corpo={juros:v,informado_por:(SESSION&&SESSION.user&&SESSION.user.id)||null};
+      // Origem de banco leva empresa; origem de caixa nao tem empresa e a
+      // restricao transacao_juros_empresa_coerente exige que fique nula.
+      if(origem==='T'){corpo.transacao_id=origemId;corpo.empresa_id=empresaId;}
+      else{corpo.caixa_saida_id=origemId;}
+      await sbPost('transacao_juros',corpo);
+    }
+    await dreFacMontar();
+  }catch(e){
+    if(btn){btn.disabled=false;btn.textContent='Gravar';}
+    alert('Não gravou.\n\n'+(e&&e.message||e));
+  }
 }
 
 const _ultimoDia=(ano,mes)=>new Date(ano,mes,0).toISOString().split('T')[0];
@@ -8566,6 +8692,25 @@ function grupoDaCategoria(catId){
     return (pai&&pai.grupo_dre)||null;
   }
   return cat.grupo_dre||null;
+}
+
+// Lancamento desta categoria tem principal + juros no mesmo valor?
+// ACRESCENTADO EM 11/12/2026, junto com a coluna exige_juros (SQL 58).
+//
+// Le no PAI e o filho herda, igual a grupo_dre e pelo mesmo motivo: a linha do
+// quadro de despesas E um pai, e dois filhos do mesmo pai com regras diferentes
+// teriam de aparecer em dois lugares.
+//
+// Nao compara nome. Casar por nome e o mecanismo do CATS_ESPECIAIS, e renomear
+// a categoria quebraria a regra em silencio.
+function exigeJuros(catId){
+  var cat=CATEGORIAS.find(function(c){return c.id===catId;});
+  if(!cat)return false;
+  if(cat.categoria_pai_id){
+    var pai=CATEGORIAS.find(function(c){return c.id===cat.categoria_pai_id;});
+    return !!(pai&&pai.exige_juros);
+  }
+  return !!cat.exige_juros;
 }
 
 // O nome que o balancete usa como rótulo da linha: o do PAI quando existe.
