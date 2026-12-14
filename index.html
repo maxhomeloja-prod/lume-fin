@@ -1452,6 +1452,7 @@ tr:hover td{background:var(--surface2);}
           </div>
           <div class="filter-group" style="justify-content:flex-end">
             <button class="btn btn-primary btn-sm" onclick="dreFacMontar()">Calcular</button>
+            <button class="btn btn-secondary btn-sm" id="dref-btn-pdf" onclick="drefExportPDF()" disabled>📄 PDF Gerencial</button>
           </div>
         </div>
         <div id="dref-aviso"></div>
@@ -7121,6 +7122,11 @@ async function dreFacMontar(){
                 empSemAliq,aliqPorEmp,porEmpresa:linhasEmp,pendentesJuros,
                 dIni,dFim,comCaixa,empresas:EMPRESAS.filter(e=>ids.indexOf(e.id)>=0)};
 
+    // So habilita o PDF depois de calcular: sem _drefDados a funcao nao tem o
+    // que imprimir, e botao que abre janela em branco parece defeito.
+    const btnPdf=document.getElementById('dref-btn-pdf');
+    if(btnPdf)btnPdf.disabled=false;
+
     const card=(cor,html)=>'<div class="card" style="border-left:3px solid var('+cor+');background:var(--surface2);margin-bottom:12px;padding:10px 12px;font-size:12px;color:var(--text)">'+html+'</div>';
 
     if(!cpvOk){
@@ -8017,6 +8023,143 @@ function _dreLinhas(d){
   L.push(['(-) Resultado Financeiro',d.finVal,'grupo']);
   L.push(['(=) Resultado antes do IR',d.resAntesIR,'calc']);
   return L;
+}
+
+// ── PDF GERENCIAL DA DRE FACILITADO ───────────────────────────────────────
+// 14/12/2026. O Resultado ja tinha PDF; o Facilitado nao tinha export nenhum.
+//
+// Mesmo padrao visual do dreExportPDF de proposito: cabecalho, tabela e rodape
+// identicos. Relatorio que muda de estetica entre abas obriga quem le a
+// reaprender onde olhar.
+//
+// A DIFERENCA QUE IMPORTA esta no quadro de premissas, que o PDF do Resultado
+// nao tem e este tem por obrigacao. O Facilitado e ESTIMATIVA: o CPV e
+// extrapolado dos SKUs com custo cadastrado, a comissao e extrapolada das
+// linhas que ja tem liquido, e o imposto sai de uma aliquota digitada. Impresso
+// com a mesma cara do outro e sem dizer isso, seria lido como se tivesse a
+// mesma dureza — e nao tem. Entao cobertura, aliquota usada por empresa e
+// pendencias vao na cara do relatorio, nao em nota de rodape.
+function _drefLinhas(d){
+  const L=[];
+  const it=o=>Object.entries(o||{}).sort((a,b)=>a[1]-b[1])
+    .forEach(e=>L.push(['    '+e[0],e[1],'item']));
+  L.push(['(+) Receita de faturamento (bruta)',d.receita,'grupo']);
+  L.push(['(-) Impostos sobre receita bruta',d.impRec===null?null:-d.impRec,'grupo']);
+  L.push(['(-) Comissões e taxas de marketplace',d.comissao===null?null:-d.comissao,'grupo']);
+  L.push(['(=) Receita líquida',d.receitaLiq,'calc']);
+  L.push(['(-) CPV',d.cpvVal===null?null:-d.cpvVal,'grupo']);
+  L.push(['(=) Lucro Bruto',d.lucroBruto,'calc']);
+  L.push(['(-) Despesas Operacionais',-d.opex,'grupo']);
+  it(d.detG.OPERACIONAL); it(d.detG.SEM);
+  L.push(['(=) EBITDA',d.ebitda,'calc']);
+  // Quando o total fica indisponivel, os itens CONHECIDOS continuam na folha —
+  // tarifa bancaria apurada nao deixa de ser fato porque falta o juros de uma
+  // parcela. Mas o pai com travessao em cima de um filho com valor parece erro
+  // de relatorio, entao o proprio rotulo diz o que falta.
+  L.push([d.fin===null
+            ? '(-) Despesas Financeiras — incompleta: falta juros de '+
+              ((d.pendentesJuros&&d.pendentesJuros.length)||0)+' parcela(s)'
+            : '(-) Despesas Financeiras',
+          d.fin===null?null:-d.fin,'grupo']);
+  it(d.detG.FINANCEIRA);
+  L.push(['(-) Impostos sobre o lucro',-d.imp,'grupo']);
+  it(d.detG.IMPOSTO);
+  L.push(['(=) Lucro Líquido do período',d.lucroLiq,'calc']);
+  return L;
+}
+
+function drefExportPDF(){
+  const d=_drefDados;
+  if(!d){alert('Calcule a DRE antes de gerar o PDF.');return;}
+  // MESMA base da tela (linha "const base=d.receitaLiq||d.receita||1"). Se o
+  // PDF usasse outra, o mesmo relatorio mostraria percentuais diferentes em
+  // dois lugares, e quem conferisse acharia que um dos dois esta errado.
+  const base=d.receitaLiq||d.receita||1;
+  const lista=d.empresas||[];
+  const fmtCnpj=c=>(c||'').replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/,'$1.$2.$3/$4-$5');
+  const consolidado=lista.length>1;
+  const tituloEmp=consolidado?('Consolidado — '+lista.length+' empresas'):(lista[0]&&lista[0].nome||'—');
+  const metaEmp=consolidado
+    ? lista.map(e=>e.nome+(e.cnpj?' ('+fmtCnpj(e.cnpj)+')':'')).join(' · ')
+    : (lista[0]&&lista[0].cnpj?'CNPJ: '+fmtCnpj(lista[0].cnpj):'');
+  const esc=t=>String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const pct=v=>v==null?'—':Number(v).toFixed(2).replace('.',',')+'%';
+
+  const linhas=_drefLinhas(d).map(l=>{
+    // Valor indisponivel imprime travessao e AV em branco. Nunca zero: zero
+    // afirmaria que a linha vale nada, e a verdade e que nao se sabe.
+    const v=l[1];
+    if(v===null||v===undefined){
+      return '<tr class="'+l[2]+'"><td class="n">'+esc(l[0])+'</td>'+
+             '<td class="v ind">—</td><td class="av"></td></tr>';
+    }
+    const av=(v/base*100).toFixed(1)+'%';
+    const neg=v<0?' neg':'';
+    return '<tr class="'+l[2]+'"><td class="n">'+esc(l[0])+'</td>'+
+      '<td class="v'+neg+'">'+dreNum(v)+'</td><td class="av">'+av+'</td></tr>';
+  }).join('');
+
+  const aliqTxt=lista.map(e=>{
+    const a=d.aliqPorEmp?d.aliqPorEmp[e.id]:undefined;
+    return esc(e.nome)+': '+(a===undefined?'<b>não informada</b>':pct(a));
+  }).join(' · ');
+
+  const pend=[];
+  if(!d.cpvOk)pend.push('CPV indisponível: cobertura abaixo do mínimo exigido');
+  if(!d.liqOk)pend.push('Comissão indisponível: cobertura abaixo do mínimo exigido');
+  if(d.empSemAliq&&d.empSemAliq.length)pend.push(d.empSemAliq.length+' empresa(s) sem alíquota informada');
+  if(d.pendentesJuros&&d.pendentesJuros.length)pend.push(d.pendentesJuros.length+' parcela(s) de empréstimo sem juros informado');
+
+  const html='<!DOCTYPE html><html><head><meta charset="UTF-8"><title>DRE Facilitado — '+esc(tituloEmp)+'</title><style>'+
+  '*{box-sizing:border-box;margin:0;padding:0}'+
+  'body{font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;padding:22px;font-size:11px}'+
+  '.cab{border-bottom:3px solid #1e9be8;padding-bottom:11px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:flex-end}'+
+  '.emp{font-size:18px;font-weight:bold;color:#0d1b2a}'+
+  '.meta{font-size:9px;color:#666;margin-top:3px;line-height:1.5;max-width:560px}'+
+  '.tit{font-size:15px;font-weight:bold;color:#1e9be8;text-align:right}'+
+  '.sub{font-size:9px;color:#888;text-align:right;margin-top:2px}'+
+  '.prem{background:#f1f5f9;border-left:3px solid #1e9be8;padding:8px 10px;margin-bottom:12px;font-size:9px;color:#334;line-height:1.7}'+
+  '.prem b{color:#0d1b2a}'+
+  '.alerta{background:#fff4e5;border-left:3px solid #d97706;padding:8px 10px;margin-bottom:12px;font-size:9px;color:#7c4a03;line-height:1.7}'+
+  'table{width:100%;border-collapse:collapse;margin-top:8px}'+
+  'th{background:#0d1b2a;color:#fff;padding:6px 8px;font-size:10px;text-align:right}'+
+  'th:first-child{text-align:left}'+
+  'td{padding:4px 8px;border-bottom:1px solid #eee}'+
+  '.n{text-align:left}.v,.av{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}'+
+  '.v{width:140px;font-weight:500}.av{width:70px;color:#888;font-size:10px}'+
+  'tr.grupo{background:#f1f5f9;font-weight:bold}'+
+  'tr.item{font-size:10px}tr.item .n{padding-left:26px;color:#555}'+
+  'tr.calc{background:#e0f2fe;font-weight:bold;border-top:2px solid #1e9be8}'+
+  '.neg{color:#c00}tr.calc .neg{color:#a00}.ind{color:#d97706}'+
+  '.nota{margin-top:12px;font-size:9px;color:#777;line-height:1.6}'+
+  '.rod{margin-top:16px;padding-top:9px;border-top:1px solid #ddd;font-size:8px;color:#999;display:flex;justify-content:space-between}'+
+  '@media print{body{padding:10px}@page{size:A4 portrait;margin:10mm}}'+
+  '</style></head><body>'+
+  '<div class="cab"><div><div class="emp">'+esc(tituloEmp)+'</div><div class="meta">'+metaEmp+'</div></div>'+
+  '<div><div class="tit">DRE FACILITADO</div>'+
+  '<div class="sub">'+fDate(d.dIni)+' a '+fDate(d.dFim)+' · Emitido em '+new Date().toLocaleString('pt-BR')+'</div></div></div>'+
+  '<div class="prem"><b>ESTIMATIVA.</b> Este relatório não é apuração contábil. '+
+  'O CPV é extrapolado a partir dos SKUs com custo cadastrado e a comissão a partir das vendas que já têm líquido apurado; '+
+  'o imposto sobre faturamento vem de alíquota informada pelo usuário, não de guia paga.<br>'+
+  '<b>Cobertura de CPV:</b> '+pct(d.cobCpv)+' da receita · <b>Cobertura de líquido:</b> '+pct(d.cobLiq)+' da receita'+
+  (d.skusSemCpv?' · <b>'+d.skusSemCpv+' SKU(s) sem CPV cadastrado</b>':'')+'<br>'+
+  '<b>Alíquota de imposto sobre faturamento:</b> '+aliqTxt+
+  (d.comCaixa?'<br><b>Inclui</b> movimentação de caixa físico.':'')+'</div>'+
+  (pend.length?'<div class="alerta"><b>Linhas indisponíveis neste relatório:</b><br>· '+pend.join('<br>· ')+
+    '<br>Onde aparece travessão, o valor não é zero: é desconhecido. Preencha o que falta na tela e gere o PDF de novo.</div>':'')+
+  '<table><thead><tr><th>Conta</th><th>Valor</th><th>AV%</th></tr></thead><tbody>'+linhas+'</tbody></table>'+
+  '<div class="nota"><b>Regime de competência na receita.</b> Receita pela data do pedido; despesas pela data do lançamento no balancete. '+
+  '<b>AV%</b> = peso sobre a Receita líquida. '+
+  'Venda cancelada não entra na receita nem no custo. '+
+  'Imposto sobre faturamento é calculado por alíquota no mês da receita — o pagamento da guia, que ocorre no mês seguinte, fica fora desta DRE e aparece inteiro no balancete. '+
+  'De parcela de empréstimo entra somente o juros informado; a amortização de principal é troca de passivo por caixa, não despesa. '+
+  'Transferências entre contas não entram.</div>'+
+  '<div class="rod"><span>Lume Financeiro — DRE facilitado (estimativa)</span><span>'+esc(tituloEmp)+'</span></div>'+
+  '<script>window.onload=function(){setTimeout(function(){window.print()},400)}<\/script>'+
+  '</body></html>';
+  const w=window.open('','_blank');
+  if(w){w.document.write(html);w.document.close();}
+  else alert('Permita pop-ups para gerar o PDF.');
 }
 
 function dreExportXLSX(){
