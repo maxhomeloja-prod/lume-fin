@@ -6879,7 +6879,7 @@ function loadDREFacilitado(){
     // EM BRANCO NAO E ZERO: empresa com faturamento e sem aliquota digitada
     // deixa a linha de imposto e tudo abaixo dela indisponivel, com aviso.
     // Zero digitado e aceito e significa isento — e uma afirmacao, nao ausencia.
-    box.innerHTML='<div style="font-size:10px;color:var(--text3);margin-bottom:5px">Empresa · alíquota de imposto sobre faturamento (%)</div>'+
+    box.innerHTML='<div style="font-size:10px;color:var(--text3);margin-bottom:5px">Empresa · alíquota de imposto s/ faturamento (%) · depreciação mensal do patrimônio (R$)</div>'+
     EMPRESAS.map(e=>
       '<label style="display:flex;align-items:center;gap:7px;padding:3px 0;cursor:pointer;font-size:12px">'+
       '<input type="checkbox" class="dref-emp-chk" value="'+e.id+'" checked>'+
@@ -6888,6 +6888,15 @@ function loadDREFacilitado(){
       'placeholder="%" title="Alíquota média de imposto sobre o faturamento bruto desta empresa" '+
       'onclick="event.stopPropagation()" '+
       'style="width:64px;padding:2px 5px;font-size:11px;text-align:right;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text)">'+
+      // DEPRECIACAO MENSAL DO PATRIMONIO INTEIRO, nao do que foi comprado no
+      // mes. Sao numeros completamente diferentes, e confundir os dois e o
+      // erro natural de quem ve um campo "depreciação" numa tela mensal —
+      // por isso o rotulo e o title dizem "patrimônio", nao "do mês".
+      // Regra pratica: 10% ao ano = patrimonio dividido por 120.
+      '<input type="number" class="dref-dep" data-emp="'+e.id+'" step="0.01" min="0" '+
+      'placeholder="deprec. R$" title="Depreciação MENSAL do patrimônio total desta empresa (não do que foi comprado no mês). A 10% ao ano: patrimônio ÷ 120. Preenchendo, a compra de ativo sai das Despesas Operacionais e esta depreciação entra depois do EBITDA. Em branco, a compra continua como despesa, igual a hoje." '+
+      'onclick="event.stopPropagation()" '+
+      'style="width:92px;padding:2px 5px;font-size:11px;text-align:right;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text)">'+
       '</label>'
     ).join('')+
     // Caixa fisico e por USUARIO, nao por empresa: caixa_saidas nao tem
@@ -6992,6 +7001,17 @@ async function dreFacMontar(){
       if(Number.isFinite(v)&&v>=0&&v<=100)aliqPorEmp[i.dataset.emp]=v;
     });
 
+    // Depreciacao informada por empresa. Campo vazio NAO entra no mapa: a
+    // diferenca entre "nao informou" e "informou zero" e o que decide se a
+    // compra de ativo daquela empresa sai ou fica nas Despesas Operacionais.
+    const depPorEmp={};
+    document.querySelectorAll('.dref-dep').forEach(i=>{
+      const txt=String(i.value||'').trim();
+      if(!txt)return;
+      const v=parseFloat(txt.replace(',','.'));
+      if(Number.isFinite(v)&&v>=0)depPorEmp[i.dataset.emp]=v;
+    });
+
     let receita=0,brutoComCpv=0,brutoComLiq=0,cpvConh=0,comConh=0;
     let cpvExtrSoma=0,comExtrSoma=0,linhasComCpv=0,linhasTotal=0;
     let skusSemCpv=0,impRecSoma=0;
@@ -7043,6 +7063,7 @@ async function dreFacMontar(){
       _drefJurosIds[k]=r.id;
     });
     const pendentesJuros=[];
+    let capexExcluido=0, capexEmDespesa=0;
 
     function somar(catId,valorAssinado,origem,origemId,meta){
       if(CATS_ESPECIAIS.has(catId))return;
@@ -7057,6 +7078,27 @@ async function dreFacMontar(){
       // no balancete e nas visoes de caixa, que e onde ele e verdade. Aqui ele
       // sairia no mes do pagamento, e esta DRE e por competencia na receita.
       if(g==='IMPOSTO_RECEITA')return;
+
+      // ── COMPRA DE ATIVO: SAI SO SE HOUVER DEPRECIACAO INFORMADA ───────
+      // 15/12/2026. O D de EBITDA e depreciacao, entao compra de maquina nao
+      // pertence ali. Mas tirar sem por depreciacao no lugar faria o custo
+      // sumir do resultado inteiro — medido com o usuario: 5 a 7 mil por mes,
+      // 60 a 84 mil por ano desaparecendo.
+      //
+      // Por isso as duas coisas sao ACOPLADAS, e por empresa: so sai o CAPEX
+      // de quem informou depreciacao. Quem nao informou fica como hoje. O
+      // sistema degrada para o comportamento atual, nao para erro.
+      //
+      // Saida de CAIXA FISICO nunca sai: caixa_saidas nao tem empresa, entao
+      // nao ha de quem herdar a decisao. Fica como despesa e o aviso diz.
+      if(eInvestimento(catId)){
+        const empMeta=(meta&&meta.empresaId)||null;
+        if(empMeta&&depPorEmp[empMeta]!==undefined){
+          capexExcluido+=Math.abs(valorAssinado);
+          return;
+        }
+        capexEmDespesa+=Math.abs(valorAssinado);
+      }
 
       // ── PARCELA DE EMPRESTIMO: SO O JUROS E DESPESA ───────────────────
       // 11/12/2026. O extrato traz a parcela inteira, principal + juros. O
@@ -7114,9 +7156,17 @@ async function dreFacMontar(){
     const receitaLiq=(comissao===null||impRec===null)?null:receita-impRec-comissao;
     const lucroBruto=(receitaLiq===null||cpvVal===null)?null:receitaLiq-cpvVal;
     const ebitda    =(lucroBruto===null)?null:lucroBruto-opex;
-    const lucroLiq  =(ebitda===null||fin===null)?null:ebitda-fin-imp;
+    // Depreciacao: soma do que foi informado para as empresas SELECIONADAS.
+    // Nao e nulavel — vazio significa "esta empresa nao usa o recurso", e o
+    // CAPEX dela ficou nas despesas. Zero aqui e um fato, nao uma ausencia.
+    const depreciacao=Object.keys(depPorEmp)
+      .filter(id=>ids.indexOf(id)>=0)
+      .reduce((a,id)=>a+depPorEmp[id],0);
+    const ebit      =(ebitda===null)?null:ebitda-depreciacao;
+    const lucroLiq  =(ebit===null||fin===null)?null:ebit-fin-imp;
 
-    _drefDados={receita,impRec,comissao,receitaLiq,cpvVal,lucroBruto,opex,ebitda,fin,imp,lucroLiq,
+    _drefDados={receita,impRec,comissao,receitaLiq,cpvVal,lucroBruto,opex,ebitda,
+                depreciacao,ebit,capexExcluido,capexEmDespesa,depPorEmp,fin,imp,lucroLiq,
                 detG,porG,cobCpv,cobLiq,cpvOk,liqOk,skusSemCpv,linhasComCpv,linhasTotal,
                 cpvConhecido:cpvConh,comissaoConhecida:comConh,
                 empSemAliq,aliqPorEmp,porEmpresa:linhasEmp,pendentesJuros,
@@ -7138,6 +7188,27 @@ async function dreFacMontar(){
         (100-(cobCpv||0)).toFixed(0)+'% da receita a partir do resto não seria estimativa, seria chute. '+
         (skusSemCpv?'<br><br>Faltam cadastrar '+skusSemCpv+' SKU(s) em Cadastros → Custos (CPV). ':'')+
         'Se o período for antigo, pode ser só vigência: custo cadastrado hoje não vale para venda de antes, por desenho.');
+    }
+    const fBR=v=>'R$ '+Number(v).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+
+    // CAPEX EXCLUIDO: sem este aviso a DRE nao reconcilia com o balancete, e
+    // quem comparar os dois vai achar que um deles esta errado.
+    if(capexExcluido>0){
+      avisoEl.innerHTML+=card('--green',
+        '<b>'+fBR(capexExcluido)+' de compra de ativo saiu das Despesas Operacionais.</b> '+
+        'Em troca entrou <b>'+fBR(depreciacao)+'</b> de depreciação, depois do EBITDA. '+
+        'No balancete a compra continua inteira — lá ela é saída de caixa, que é o que de fato foi.');
+    }
+    // O CONTRARIO: ha compra de ativo e ninguem informou depreciacao. Nao e
+    // erro, e o comportamento padrao — mas quem nao sabe que o recurso existe
+    // nunca vai usa-lo.
+    if(capexEmDespesa>0&&!capexExcluido){
+      avisoEl.innerHTML+=card('--amber',
+        '<b>'+fBR(capexEmDespesa)+' de compra de ativo está dentro das Despesas Operacionais</b>, '+
+        'reduzindo o EBITDA no mês da compra. Informando a depreciação mensal no cabeçalho, '+
+        'essa compra sai daqui e entra como depreciação depois do EBITDA — que é onde ela pertence. '+
+        '<span style="color:var(--text3)">Regra prática: 10% ao ano equivale ao patrimônio ÷ 120 por mês. '+
+        'Compra paga pelo caixa físico nunca sai, porque o caixa não tem empresa de quem herdar a decisão.</span>');
     }
     if(pendentesJuros.length){
       const fmt=v=>Number(v).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -7244,6 +7315,11 @@ function dreFacHtml(d){
   h+=itens(d.detG.OPERACIONAL);
   h+=itens(d.detG.SEM);
   h+=L('= EBITDA',d.ebitda,'dre-calc','igual ao EBIT: não há depreciação lançada no sistema');
+  h+=L('(−) Depreciação e amortização',-d.depreciacao,'',
+       d.depreciacao>0
+         ? 'informada no cabeçalho · compra de ativo saiu das despesas operacionais'
+         : 'nenhuma informada · compra de ativo segue em despesas operacionais');
+  h+=L('(=) Resultado Operacional (EBIT)',d.ebit,'dre-calc');
   h+=L('(−) Despesas Financeiras',d.fin===null?null:-d.fin,'',
        d.fin===null
          ? 'juros não informado em '+d.pendentesJuros.length+' parcela(s)'
@@ -8052,6 +8128,8 @@ function _drefLinhas(d){
   L.push(['(-) Despesas Operacionais',-d.opex,'grupo']);
   it(d.detG.OPERACIONAL); it(d.detG.SEM);
   L.push(['(=) EBITDA',d.ebitda,'calc']);
+  L.push(['(-) Depreciação e amortização',-d.depreciacao,'grupo']);
+  L.push(['(=) Resultado Operacional (EBIT)',d.ebit,'calc']);
   // Quando o total fica indisponivel, os itens CONHECIDOS continuam na folha —
   // tarifa bancaria apurada nao deixa de ser fato porque falta o juros de uma
   // parcela. Mas o pai com travessao em cima de um filho com valor parece erro
@@ -8084,6 +8162,7 @@ function drefExportPDF(){
     : (lista[0]&&lista[0].cnpj?'CNPJ: '+fmtCnpj(lista[0].cnpj):'');
   const esc=t=>String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   const pct=v=>v==null?'—':Number(v).toFixed(2).replace('.',',')+'%';
+  const fmtBR=v=>'R$ '+Number(v||0).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
 
   const linhas=_drefLinhas(d).map(l=>{
     // Valor indisponivel imprime travessao e AV em branco. Nunca zero: zero
@@ -8143,7 +8222,10 @@ function drefExportPDF(){
   'o imposto sobre faturamento vem de alíquota informada pelo usuário, não de guia paga.<br>'+
   '<b>Cobertura de CPV:</b> '+pct(d.cobCpv)+' da receita · <b>Cobertura de líquido:</b> '+pct(d.cobLiq)+' da receita'+
   (d.skusSemCpv?' · <b>'+d.skusSemCpv+' SKU(s) sem CPV cadastrado</b>':'')+'<br>'+
-  '<b>Alíquota de imposto sobre faturamento:</b> '+aliqTxt+
+  '<b>Alíquota de imposto sobre faturamento:</b> '+aliqTxt+'<br>'+
+  '<b>Depreciação:</b> '+(d.depreciacao>0
+    ? fmtBR(d.depreciacao)+'/mês informada · '+fmtBR(d.capexExcluido||0)+' de compra de ativo retirada das Despesas Operacionais'
+    : 'não informada · compra de ativo'+((d.capexEmDespesa||0)>0?' ('+fmtBR(d.capexEmDespesa)+')':'')+' permanece nas Despesas Operacionais')+
   (d.comCaixa?'<br><b>Inclui</b> movimentação de caixa físico.':'')+'</div>'+
   (pend.length?'<div class="alerta"><b>Linhas indisponíveis neste relatório:</b><br>· '+pend.join('<br>· ')+
     '<br>Onde aparece travessão, o valor não é zero: é desconhecido. Preencha o que falta na tela e gere o PDF de novo.</div>':'')+
@@ -8153,6 +8235,7 @@ function drefExportPDF(){
   'Venda cancelada não entra na receita nem no custo. '+
   'Imposto sobre faturamento é calculado por alíquota no mês da receita — o pagamento da guia, que ocorre no mês seguinte, fica fora desta DRE e aparece inteiro no balancete. '+
   'De parcela de empréstimo entra somente o juros informado; a amortização de principal é troca de passivo por caixa, não despesa. '+
+  '<b>Depreciação</b> informada pelo usuário, não calculada a partir de cadastro de bens — quando informada, a compra de ativo sai das Despesas Operacionais e passa a ser reconhecida por esta linha. '+
   'Transferências entre contas não entram.</div>'+
   '<div class="rod"><span>Lume Financeiro — DRE facilitado (estimativa)</span><span>'+esc(tituloEmp)+'</span></div>'+
   '<script>window.onload=function(){setTimeout(function(){window.print()},400)}<\/script>'+
@@ -8835,6 +8918,18 @@ function grupoDaCategoria(catId){
     return (pai&&pai.grupo_dre)||null;
   }
   return cat.grupo_dre||null;
+}
+
+// Lancamento desta categoria e compra de ativo (CAPEX)?
+// ACRESCENTADO EM 15/12/2026, junto com a coluna e_investimento (SQL 59).
+//
+// LE NA PROPRIA CATEGORIA, sem herdar do pai — ao contrario de grupo_dre e
+// exige_juros. Motivo: "Custos Fixos" tem quatro filhas e SO uma e compra de
+// ativo. As outras tres (Serviços Prestados, Frete e Logística, Manutenção e
+// Reparos) sao despesa de verdade, e herdar marcaria as quatro.
+function eInvestimento(catId){
+  var cat=CATEGORIAS.find(function(c){return c.id===catId;});
+  return !!(cat&&cat.e_investimento);
 }
 
 // Lancamento desta categoria tem principal + juros no mesmo valor?
