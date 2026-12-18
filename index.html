@@ -511,7 +511,7 @@ tr:hover td{background:var(--surface2);}
     <div class="modal-title">Entrega sem OP</div>
     <div class="form-group"><label class="form-label">SKU</label><input class="form-control" id="fac-sem-op-sku" placeholder="Ex: LC001-CAL" oninput="faccaoBuscarPrecoSKU(this.value.trim())"></div>
     <div class="form-group"><label class="form-label">Quantidade</label><input class="form-control" type="number" id="fac-sem-op-qtd" min="1" placeholder="0"></div>
-    <div class="form-group"><label class="form-label">Preço unitário (R$)</label><input class="form-control" type="number" id="fac-sem-op-preco" step="0.01" min="0" placeholder="0,00"></div>
+    <div class="form-group"><label class="form-label">Preço unitário (R$)</label><input class="form-control" type="number" id="fac-sem-op-preco" step="0.01" min="0" placeholder="0,00"><div id="fac-sem-op-aviso" style="font-size:11px;color:var(--red);margin-top:4px"></div></div>
     <div class="form-group"><label class="form-label">Observação</label><input class="form-control" id="fac-sem-op-obs" placeholder="Opcional"></div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="fecharModal('modal-fac-sem-op')">Cancelar</button>
@@ -1869,7 +1869,7 @@ tr:hover td{background:var(--surface2);}
     <input type="hidden" id="op-id">
     <div class="form-row">
       <div class="form-group"><label class="form-label">SKU</label><input class="form-control" type="text" id="op-sku" list="op-sku-list" oninput="onOpSkuInput()"><datalist id="op-sku-list"></datalist></div>
-      <div class="form-group"><label class="form-label">Terceiro (Facção)</label><select class="form-control" id="op-terceiro"><option value="">Sem terceiro</option></select></div>
+      <div class="form-group"><label class="form-label">Terceiro (Facção)</label><select class="form-control" id="op-terceiro" onchange="onOpTerceiroChange()"><option value="">Sem terceiro</option></select></div>
     </div>
     <div class="form-group"><label class="form-label">Descrição</label><input class="form-control" type="text" id="op-desc" placeholder="Preenchido automaticamente pelo SKU"></div>
     <div class="form-row">
@@ -2927,7 +2927,29 @@ async function carregarBase(){
     const empMapCat={};EMPRESAS.forEach(e=>{empMapCat[e.id]=e.nome;});
     if(sel2)sel2.innerHTML='<option value="">Todas</option>'+CONTAS.map(c=>`<option value="${c.id}">${c.banco} · ${c.nome_conta}${empMapCat[c.empresa_id]?' ('+empMapCat[c.empresa_id]+')':''}</option>`).join('');
     try{_terceiros=await sbGet('terceiros',`?empresa_id=in.(${_empIds})&ativo=eq.true&order=nome`);}catch(e){_terceiros=[];}
-    try{const pf=await sbGet('precos_faccao',`?empresa_id=in.(${_empIds})&ativo=eq.true&limit=1000`);_precosOp={};pf.forEach(p=>{_precosOp[p.sku.toUpperCase()]=p.preco;});}catch(e){_precosOp={};}
+    // PRECO DE FACCAO E POR TERCEIRIZADO. Ate 18/12/2026 este mapa era
+    // _precosOp[SKU] = preco, com os precos de TODOS os terceirizados
+    // empilhados na mesma chave — o ultimo lido ganhava.
+    //
+    // O estrago medido: a tabela tem 100 SKUs escritos em duas grafias, a
+    // facção em minusculas e a PRODUCAO INTERNA em MAIUSCULAS. Como a chave
+    // era .toUpperCase(), 'M3_140_LILAS_01_vb' (Tiago, 1,97) e
+    // 'M3_140_LILAS_01_VB' (Produção Interna, 5,97) viravam a MESMA chave.
+    // A linha da Produção Interna foi criada um segundo depois e ganhava.
+    // Resultado: OP do Tiago nascia com 5,97, e cada entrega dele era paga a
+    // quase o triplo. OP-0488 sozinha acumulou R$ 744,00 de erro.
+    //
+    // Agora a chave e TERCEIRO + SKU. Dois terceirizados deixam de disputar a
+    // mesma posicao, e e por isso que a normalizacao para maiusculas pode
+    // continuar: ela so une grafias DENTRO do mesmo terceirizado.
+    //
+    // EMPRESA FICA FORA DA CHAVE de proposito: medido em 18/12/2026, os 1.846
+    // precos ativos sao todos da Maxhome, enquanto ha OP nas duas empresas.
+    // Exigir empresa igual deixaria toda OP da Lume sem preco.
+    try{
+      const pf=await sbGet('precos_faccao',`?empresa_id=in.(${_empIds})&ativo=eq.true&limit=20000`);
+      _precosOp=montarMapaPrecos(pf);
+    }catch(e){_precosOp={};}
     await verificarPerfil();
     await verificarBOMPendencias();
   }
@@ -4211,7 +4233,7 @@ async function loadPrecosFaccao(forcar){
         +'Não foi possível carregar os preços: '+(e.message||e)+'</div>';
       return;
     }
-    _precosOp={};_precosFaccaoFull.forEach(p=>{_precosOp[String(p.sku).toUpperCase()]=p.preco;});
+    _precosOp=montarMapaPrecos(_precosFaccaoFull);
   }
 
   // Os dois filtros existiam no HTML e chamavam esta funcao, mas a funcao nunca
@@ -4932,9 +4954,8 @@ async function loadOPs(){
   // Preencher select de terceiros no modal
   const selOM=document.getElementById('op-terceiro');
   if(selOM)selOM.innerHTML='<option value="">Sem terceiro</option>'+_terceiros.map(t=>`<option value="${t.id}">${t.nome}</option>`).join('');
-  // Preencher datalist de SKUs
-  const dl=document.getElementById('op-sku-list');
-  if(dl){const skus=Object.keys(_precosOp);dl.innerHTML=skus.map(s=>`<option value="${s}">`).join('');}
+  // Datalist de SKUs: montado por responsavel, ver atualizarDatalistSkus().
+  atualizarDatalistSkus();
 
   let q=`?empresa_id=in.(${_empIdsOP})&order=criado_em.desc&limit=200`;
   if(sit)q+=`&situacao=eq.${sit}`;
@@ -5020,7 +5041,11 @@ function abrirModalOP(id,e){
   document.getElementById('op-prev').value=op?.data_previsao||'';
   document.getElementById('op-obs').value=op?.observacao||'';
   document.getElementById('op-terceiro').value=op?.terceiro_id||'';
-  if(op?.sku)mostrarHintPreco(op.sku);
+  // O terceiro e atribuido ANTES do hint de proposito: mostrarHintPreco le o
+  // select, e na ordem inversa a edicao de uma OP existente consultaria o
+  // preco do responsavel errado.
+  atualizarDatalistSkus();
+  if(op?.sku)mostrarHintPreco(op.sku.toUpperCase());
   abrirModal('modal-op');
 }
 
@@ -5029,17 +5054,87 @@ function onOpSkuInput(){
   mostrarHintPreco(sku);
 }
 
+// Monta _precosOp como { terceiro_id: { SKU_MAIUSCULO: preco } }.
+//
+// Colisao DENTRO do mesmo terceirizado — duas grafias do mesmo SKU com precos
+// diferentes — nao e resolvida escolhendo uma: fica registrada em _precosConflito
+// e a tela avisa. Escolher calado e exatamente como este defeito nasceu, e
+// trocar "o ultimo global ganha" por "o ultimo do terceiro ganha" so tornaria
+// o erro mais raro, nao impossivel.
+let _precosConflito={};
+function montarMapaPrecos(linhas){
+  const mapa={}; _precosConflito={};
+  (linhas||[]).forEach(p=>{
+    const t=p.terceiro_id||'__sem_terceiro__';
+    const k=String(p.sku||'').toUpperCase();
+    if(!k)return;
+    if(!mapa[t])mapa[t]={};
+    const antes=mapa[t][k];
+    if(antes!==undefined&&Number(antes)!==Number(p.preco)){
+      if(!_precosConflito[t])_precosConflito[t]={};
+      _precosConflito[t][k]=[Number(antes),Number(p.preco)].sort((a,b)=>a-b);
+    }
+    mapa[t][k]=p.preco;
+  });
+  return mapa;
+}
+
 function mostrarHintPreco(sku){
-  const preco=_precosOp[sku];
   const hint=document.getElementById('op-preco-hint');
-  if(preco){
-    document.getElementById('op-preco').value=preco;
-    hint.textContent=`✓ Preço da tabela: ${fBRL(preco)}`;
+  const campo=document.getElementById('op-preco');
+  const tercSel=document.getElementById('op-terceiro');
+  const tercId=tercSel?tercSel.value:'';
+  const tercNome=(tercSel&&tercSel.selectedOptions[0]&&tercSel.selectedOptions[0].textContent)||'';
+  if(!hint)return;
+
+  // SEM TERCEIRIZADO NAO HA PRECO. Ate 18/12/2026 a tela sugeria sem saber de
+  // quem era o preco, e foi assim que a OP do Tiago pegou o valor da Produção
+  // Interna. Preco de faccao e um acordo com UMA pessoa; sem saber qual, nao
+  // ha o que sugerir — e preencher o campo seria pior que deixar vazio.
+  if(!tercId){
+    hint.textContent=sku?'Escolha o responsável para o preço da tabela aparecer':'';
+    hint.style.color='var(--text3)';
+    return;
+  }
+
+  const conflito=_precosConflito[tercId]&&_precosConflito[tercId][sku];
+  if(conflito){
+    hint.textContent='⚠ '+tercNome+' tem dois preços cadastrados para este SKU ('+
+      fBRL(conflito[0])+' e '+fBRL(conflito[1])+'). Corrija no cadastro de preços e digite o valor à mão.';
+    hint.style.color='var(--red)';
+    return;
+  }
+
+  const preco=_precosOp[tercId]&&_precosOp[tercId][sku];
+  if(preco!==undefined&&preco!==null){
+    if(campo)campo.value=preco;
+    hint.textContent='✓ Preço de '+tercNome+': '+fBRL(preco);
     hint.style.color='var(--green)';
   }else{
-    hint.textContent=sku?'SKU não encontrado na tabela de preços':'';
+    hint.textContent=sku?('SKU sem preço cadastrado para '+tercNome):'';
     hint.style.color='var(--text3)';
   }
+}
+
+// Trocar o responsavel tem de refazer a busca: o preco e DELE, nao do SKU.
+function onOpTerceiroChange(){
+  const sku=(document.getElementById('op-sku').value||'').trim().toUpperCase();
+  mostrarHintPreco(sku);
+  atualizarDatalistSkus();
+}
+
+// O datalist passa a listar so os SKUs que o responsavel escolhido tem
+// cadastrados. Sem responsavel, lista todos — serve para digitar, mas nenhum
+// preco e sugerido.
+function atualizarDatalistSkus(){
+  const dl=document.getElementById('op-sku-list');
+  if(!dl)return;
+  const tercSel=document.getElementById('op-terceiro');
+  const tercId=tercSel?tercSel.value:'';
+  let skus;
+  if(tercId&&_precosOp[tercId])skus=Object.keys(_precosOp[tercId]);
+  else skus=[...new Set(Object.values(_precosOp).flatMap(m=>Object.keys(m)))];
+  dl.innerHTML=skus.sort().map(x=>'<option value="'+x+'">').join('');
 }
 
 async function salvarOP(){
@@ -5417,7 +5512,14 @@ async function uploadOPs(input){
       await sbPost('ordens_producao',{
         empresa_id:empresaSel,numero,sku:sku.toUpperCase(),
         descricao:desc||sku,quantidade:parseInt(qtdS),
-        preco_unitario:precoS?parseFloat(precoS.replace(',','.')):(_precosOp[sku.toUpperCase()]||0),
+        // O preco da planilha manda; faltando, busca o do TERCEIRO daquela
+        // linha. Antes buscava _precosOp[SKU], que era o mapa global — mesma
+        // origem do erro que pos 5,97 da Produção Interna numa OP do Tiago.
+        // Linha sem terceiro fica com zero, que e o certo: nao ha de quem
+        // herdar preco.
+        preco_unitario:precoS
+          ? parseFloat(precoS.replace(',','.'))
+          : ((tercId&&_precosOp[tercId]&&_precosOp[tercId][sku.toUpperCase()])||0),
         situacao:'ABERTA',terceiro_id:tercId,
         data_previsao:prev||null,observacao:obs||null,
         quantidade_entregue:0,criado_por:SESSION.user.id
@@ -11643,14 +11745,32 @@ async function faccaoBuscarPrecoSKU(sku){
   if(!sku||!FACCAO_LOGADO)return;
   const el=document.getElementById('fac-sem-op-preco');
   try{
-    // Tentar exact match primeiro, depois ilike
-    let rows=await sbGet('precos_faccao',
-      '?terceiro_id=eq.'+FACCAO_LOGADO.id+
-      '&sku=ilike.'+encodeURIComponent(sku.trim())+'&limit=1');
-    if(rows[0]?.preco&&el){
-      el.value=rows[0].preco;
+    // 18/12/2026. A versao anterior tinha tres defeitos:
+    //   · nao filtrava ativo=true, entao preco desativado podia voltar;
+    //   · limit=1 sem ORDER BY, entao com duas linhas qual voltava era sorte;
+    //   · sku=ilike com o SKU cru — e em LIKE o '_' e curinga de UM caractere.
+    //     Os SKUs daqui sao cheios de underscore (M3_140_LILAS_01_VB), entao o
+    //     padrao casava com qualquer coisa naquelas posicoes.
+    //
+    // Agora traz as linhas ATIVAS do terceirizado e casa em JS, sem curinga.
+    // Duas grafias com precos diferentes NAO escolhem sozinhas: avisa e deixa
+    // o campo vazio, para o valor ser digitado de proposito e nao por sorteio.
+    const alvo=String(sku||'').trim().toUpperCase();
+    const rows=await sbGet('precos_faccao',
+      '?terceiro_id=eq.'+FACCAO_LOGADO.id+'&ativo=eq.true&limit=20000');
+    const achadas=(rows||[]).filter(r=>String(r.sku||'').toUpperCase()===alvo);
+    const precos=[...new Set(achadas.map(r=>Number(r.preco)))];
+    const aviso=document.getElementById('fac-sem-op-aviso');
+    if(aviso)aviso.textContent='';
+    if(precos.length===1&&el){
+      el.value=precos[0];
       el.style.background='var(--green-bg,#e8f5e9)';
       setTimeout(()=>{if(el)el.style.background='';},1500);
+    }else if(precos.length>1){
+      if(el)el.value='';
+      if(aviso)aviso.textContent='⚠ Este SKU tem '+precos.length+
+        ' preços cadastrados para você ('+precos.map(v=>fBRL(v)).join(' e ')+
+        '). Confirme com o responsável antes de lançar.';
     }
   }catch(e){}
 }
